@@ -122,11 +122,13 @@ for ARG in "$@"; do
       exit 1
     fi
     IFACE_NAME="${IFACE}"
+    ip l set dev "${IFACE_NAME}" up || echo "warning: could not set interface ${IFACE_NAME} up" >&2
     if [ "${VLAN}" -ne 0 ] ; then
         IFACE_NAME="${IFACE}.${VLAN}"
         if ! ip link show "${IFACE_NAME}" >/dev/null 2>&1 ; then
             ip l a link "${IFACE}" name "${IFACE_NAME}" type vlan id "${VLAN}" || echo "warning: could not create vlan interface ${IFACE_NAME}" >&2
         fi
+        ip l set dev "${IFACE_NAME}" up || echo "warning: could not set interface ${IFACE_NAME} up" >&2
     fi
     NEIGHBOR_CONFIG+=" neighbor ${IFACE_NAME} interface remote-as external
  neighbor ${IFACE_NAME} capability link-local
