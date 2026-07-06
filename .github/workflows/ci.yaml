@@ -10,6 +10,7 @@ on:
       - master
     tags:
       - "v*"
+  pull_request:
 
 env:
   REGISTRY: ghcr.io
@@ -19,6 +20,7 @@ jobs:
   build-and-push-image:
     name: Build Docker container and push it to GitHub registry
     runs-on: lab
+    if: github.event_name != 'pull_request'
     permissions:
       packages: write
       contents: read
@@ -46,3 +48,83 @@ jobs:
       - name: Publish versioned image (on tag)
         if: startsWith(github.ref, 'refs/tags/v')
         run: just --timestamp oci_repo=ghcr.io push-versioned
+
+  build:
+    name: Build and push temp artifacts
+    runs-on: lab
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      packages: write
+      contents: read
+
+    outputs:
+      version: "${{ steps.version-gen.outputs.version }}"
+
+    steps:
+      - name: Check out the repo
+        uses: actions/checkout@v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: true
+
+      - name: Login to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate temp artifacts version
+        id: version-gen
+        env:
+          commit_sha: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          echo "version=v0-${commit_sha::9}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push temp artifacts
+        run: |
+          just --timestamp oci_repo=ghcr.io version="${{ steps.version-gen.outputs.version }}" push
+
+  vlab:
+    needs:
+      - build
+    if: github.event_name == 'pull_request'
+    uses: githedgehog/fabricator/.github/workflows/run-vlab.yaml@master
+    with:
+      skip: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'ci:-vlab') }}
+      fabricatorref: master
+      # Single-line with no literal double quotes: run-vlab's Inputs summary step
+      # echoes prebuild inside "..." and breaks on embedded quotes. Use GNU sed
+      # \x22 for the Go string's double quotes.
+      prebuild: sed -ri 's@^\s*HostBGPContainer:.*@\t\tHostBGPContainer:\x20\x22${{ needs.build.outputs.version }}\x22,@' pkg/fab/versions.go && go fmt pkg/fab/versions.go
+      fabricmode: spine-leaf
+      gateway: false
+      includeonie: false
+      buildmode: iso
+      vpcmode: l2vni
+      hybrid: false
+
+  vlabs:
+    runs-on: ubuntu-latest
+    needs:
+      - build
+      - vlab
+    if: ${{ always() && github.event_name == 'pull_request' }}
+
+    steps:
+      - run: |
+          if [[ "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]]; then
+            echo "Fork PR: build/vlab are intentionally skipped (GITHUB_TOKEN has no package-write access for forks)"
+            exit 0
+          fi
+
+          build_result="${{ needs.build.result }}"
+          vlab_result="${{ needs.vlab.result }}"
+          if [[ "$build_result" == "success" && ( "$vlab_result" == "success" || "$vlab_result" == "skipped" ) ]]; then
+            exit 0
+          else
+            exit 1
+          fi
