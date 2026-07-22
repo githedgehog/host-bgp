@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Usage:
-# ./hostbgp-config.sh [ASN] <VPC-SUBNET-NAME-1>:v=<VLAN>:i=<INTERFACE1>[:i=<INTERFACE2>...]:a=<ADDRESS1>[:a=<ADDRESS2>...] [<VPC-SUBNET-NAME-2>:...] [--routes <PREFIX1>:i=<INTERFACE>[:d=<DISTANCE>] [<PREFIX2>:...]]
+# ./hostbgp-config.sh [ASN] <VPC-SUBNET-NAME-1>:v=<VLAN>:i=<INTERFACE1>[:i=<INTERFACE2>...]:a=<ADDRESS1>[:a=<ADDRESS2>...] [<VPC-SUBNET-NAME-2>:...] [--routes <PREFIX1>:i=<INTERFACE>[:d=<DISTANCE>] [<PREFIX2>:...]] [--roce <INTERFACE1>:a=<ADDRESS1> [<INTERFACE2>:a=<ADDRESS2>...]]
 
 OUTPUT_FILE="/etc/frr/frr.conf"
 DEFAULT_ASN=64999
@@ -71,26 +71,40 @@ fi
 
 VPC_ARGS=()
 ROUTE_ARGS=()
-IN_ROUTES=0
+ROCE_ARGS=()
+SECTION="vpc"
 for ARG in "$@"; do
-  if [[ "$ARG" == "--routes" ]]; then
-    IN_ROUTES=1
-    continue
-  fi
-  if [[ "$IN_ROUTES" -eq 1 ]]; then
-    ROUTE_ARGS+=("$ARG")
-  else
-    VPC_ARGS+=("$ARG")
-  fi
+  case "$ARG" in
+    --routes)
+      SECTION="routes"
+      continue
+      ;;
+    --roce)
+      SECTION="roce"
+      continue
+      ;;
+  esac
+  case "$SECTION" in
+    vpc)
+      VPC_ARGS+=("$ARG")
+      ;;
+    routes)
+      ROUTE_ARGS+=("$ARG")
+      ;;
+    roce)
+      ROCE_ARGS+=("$ARG")
+      ;;
+  esac
 done
 
 if [ "${#VPC_ARGS[@]}" -lt 1 ]; then
-  echo "Usage: $0 [ASN] <VPC-SUBNET-NAME-1>:v=<VLAN>:i=<INTERFACE1>[:i=<INTERFACE2>...]:a=<ADDRESS1>[:a=<ADDRESS2>...] [<VPC-SUBNET-NAME-2>:...] [--routes <PREFIX1>:i=<INTERFACE>[:d=<DISTANCE>] [<PREFIX2>:...]]"
+  echo "Usage: $0 [ASN] <VPC-SUBNET-NAME-1>:v=<VLAN>:i=<INTERFACE1>[:i=<INTERFACE2>...]:a=<ADDRESS1>[:a=<ADDRESS2>...] [<VPC-SUBNET-NAME-2>:...] [--routes <PREFIX1>:i=<INTERFACE>[:d=<DISTANCE>] [<PREFIX2>:...]] [--roce <INTERFACE1>:a=<ADDRESS1> [<INTERFACE2>:a=<ADDRESS2>...]]"
   echo "ASN will default to 64999 if not provided"
   echo "Addresses should be IPv4 /32"
   echo "VLAN 0 means untagged"
   echo "At least one VPC subnet is required, and at least one interface, VLAN and address per VPC; parameters (v=, i=, a=) can appear in any order"
   echo "Static routes are optional and specified after --routes as <PREFIX>:i=<INTERFACE>[:d=<DISTANCE>]; PREFIX is an IPv4 CIDR, DISTANCE (1-255) defaults to FRR's default if omitted"
+  echo "RoCE addresses are optional and specified after --roce as <INTERFACE>:a=<ADDRESS>; each address (IPv4 /32) is assigned to that interface and advertised only on that interface's BGP session; INTERFACE must also be a VPC interface (i=), one address per interface"
   exit 1
 fi
 
@@ -99,7 +113,48 @@ NETWORK_CONFIG=""
 NEIGHBOR_CONFIG=""
 ROUTE_MAP_CONFIG=""
 STATIC_ROUTE_CONFIG=""
+ROCE_CONFIG=""
+ROCE_IFACE_CONFIG=""
+ROCE_NETWORK_CONFIG=""
 declare -A VPC_NAMES_SEEN
+declare -A ROCE_ADDR
+declare -A ROCE_MATCHED
+
+# Parse --roce args into a map (base interface -> IPv4 /32 address). Each RoCE
+# address rides the existing VPC session on its interface, so binding to the
+# effective neighbor (and any VLAN sub-interface) happens later in the VPC loop.
+for ARG in "${ROCE_ARGS[@]}"; do
+  IFACE="${ARG%%:*}"
+  REST="${ARG#*:}"
+
+  ADDR=""
+  IFS=':' read -ra PARTS <<< "$REST"
+  for PART in "${PARTS[@]}"; do
+    case "$PART" in
+      a=*)
+        ADDR="${PART#a=}"
+        ;;
+      *)
+        echo "Unknown parameter: $PART" >&2
+        exit 1
+        ;;
+    esac
+  done
+
+  if ! valid_interface "$IFACE"; then
+    echo "Invalid RoCE interface: $IFACE in argument: $ARG" >&2
+    exit 1
+  fi
+  if [[ -z "$ADDR" ]] || ! valid_ipv4_32 "$ADDR"; then
+    echo "Invalid or missing RoCE address in argument: $ARG (hint: must be IPv4 /32)" >&2
+    exit 1
+  fi
+  if [[ -n "${ROCE_ADDR[$IFACE]}" ]]; then
+    echo "Duplicate RoCE interface detected: $IFACE (one address per interface)" >&2
+    exit 1
+  fi
+  ROCE_ADDR[$IFACE]="$ADDR"
+done
 
 for ARG in "${VPC_ARGS[@]}"; do
   # Split on first colon to get VPC-SUBNET-NAME and the rest
@@ -167,9 +222,37 @@ for ARG in "${VPC_ARGS[@]}"; do
         fi
         ip l set dev "${IFACE_NAME}" up || echo "warning: could not set interface ${IFACE_NAME} up" >&2
     fi
+    # By default the neighbor advertises the shared per-VPC route-map. If this
+    # interface has a RoCE address, swap in a per-interface route-map that permits
+    # both the VPC prefixes and that one RoCE /32, so the RoCE address is
+    # advertised only on this interface's session.
+    OUT_ROUTE_MAP="${VPC_SUBNET_NAME}"
+    if [[ -n "${ROCE_ADDR[$IFACE]}" ]]; then
+      if [[ -n "${ROCE_MATCHED[$IFACE]}" ]]; then
+        echo "RoCE interface ${IFACE} is used by more than one VPC attachment; cannot determine a unique session" >&2
+        exit 1
+      fi
+      ROCE_MATCHED[$IFACE]=1
+      ROCE_IP="${ROCE_ADDR[$IFACE]}"
+      OUT_ROUTE_MAP="roce-${IFACE}-v${VLAN}"
+      ROCE_CONFIG+="ip prefix-list ${OUT_ROUTE_MAP} permit ${ROCE_IP}
+!
+route-map ${OUT_ROUTE_MAP} permit 10
+ match ip address prefix-list ${VPC_SUBNET_NAME}
+route-map ${OUT_ROUTE_MAP} permit 20
+ match ip address prefix-list ${OUT_ROUTE_MAP}
+!
+"
+      ROCE_IFACE_CONFIG+="interface ${IFACE_NAME}
+ ip address ${ROCE_IP}
+!
+"
+      ROCE_NETWORK_CONFIG+="  network ${ROCE_IP}
+"
+    fi
     NEIGHBOR_CONFIG+=" neighbor ${IFACE_NAME} interface remote-as external
  neighbor ${IFACE_NAME} capability link-local
- neighbor ${IFACE_NAME} route-map ${VPC_SUBNET_NAME} out
+ neighbor ${IFACE_NAME} route-map ${OUT_ROUTE_MAP} out
 "
   done
   if [[ "${#ADDRESSES[@]}" -eq 0 ]]; then
@@ -194,6 +277,15 @@ for ARG in "${VPC_ARGS[@]}"; do
   done
   ROUTE_MAP_CONFIG+="!
 "
+done
+
+# Every --roce interface must correspond to a VPC interface, since the RoCE
+# address rides that interface's existing VPC BGP session.
+for IFACE in "${!ROCE_ADDR[@]}"; do
+  if [[ -z "${ROCE_MATCHED[$IFACE]}" ]]; then
+    echo "RoCE interface ${IFACE} does not correspond to any VPC interface; it must ride an existing VPC BGP session" >&2
+    exit 1
+  fi
 done
 
 for ARG in "${ROUTE_ARGS[@]}"; do
@@ -247,15 +339,15 @@ for ARG in "${ROUTE_ARGS[@]}"; do
 done
 
 cat <<EOF > "${OUTPUT_FILE}"
-${ROUTE_MAP_CONFIG}!
+${ROUTE_MAP_CONFIG}${ROCE_CONFIG}!
 interface lo
 ${VIP_CONFIG}!
-${STATIC_ROUTE_CONFIG}router bgp ${ASN}
+${ROCE_IFACE_CONFIG}${STATIC_ROUTE_CONFIG}router bgp ${ASN}
  no bgp ebgp-requires-policy
  bgp bestpath as-path multipath-relax
  timers bgp 3 9
 ${NEIGHBOR_CONFIG} address-family ipv4 unicast
   maximum-paths 4
-${NETWORK_CONFIG} !
+${NETWORK_CONFIG}${ROCE_NETWORK_CONFIG} !
 !
 EOF
