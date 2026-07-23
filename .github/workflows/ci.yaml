@@ -56,6 +56,7 @@ jobs:
     permissions:
       packages: write
       contents: read
+      pull-requests: write
 
     outputs:
       version: "${{ steps.version-gen.outputs.version }}"
@@ -87,6 +88,18 @@ jobs:
       - name: Build and push temp artifacts
         run: |
           just --timestamp oci_repo=ghcr.io version="${{ steps.version-gen.outputs.version }}" push
+
+      - name: Comment on PR with temp artifacts version
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: '🚀 Temp artifacts published: `${{ steps.version-gen.outputs.version }}` 🚀'
+            })
 
   vlab:
     needs:
