@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # Usage:
-# ./hostbgp-config.sh [ASN] <VPC-SUBNET-NAME-1>:v=<VLAN>:i=<INTERFACE1>[:i=<INTERFACE2>...]:a=<ADDRESS1>[:a=<ADDRESS2>...] [<VPC-SUBNET-NAME-2>:...] [--routes <PREFIX1>:i=<INTERFACE>[:d=<DISTANCE>] [<PREFIX2>:...]] [--roce <INTERFACE1>:a=<ADDRESS1> [<INTERFACE2>:a=<ADDRESS2>...]]
+# ./hostbgp-config.sh [ASN] <VPC-SUBNET-NAME-1>:v=<VLAN>:i=<INTERFACE1>[,<ALIAS1>][:i=<INTERFACE2>[,<ALIAS2>]...]:a=<ADDRESS1>[:a=<ADDRESS2>...] [<VPC-SUBNET-NAME-2>:...] [--routes <PREFIX1>:i=<INTERFACE>[:d=<DISTANCE>] [<PREFIX2>:...]] [--roce <INTERFACE-OR-ALIAS1>:a=<ADDRESS1> [<INTERFACE-OR-ALIAS2>:a=<ADDRESS2>...]]
 
 OUTPUT_FILE="/etc/frr/frr.conf"
 DEFAULT_ASN=64999
@@ -25,6 +25,17 @@ function valid_interface() {
   [[ "$iface" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
   # Enforce typical Linux interface name length limit (15 characters)
   [[ "${#iface}" -le 15 ]]
+}
+
+# Check that an existing interface is in fact a VLAN sub-interface of the
+# given parent with the given VLAN ID, so an alias (or the default
+# <parent>.<vlan> name) is never silently reused for an unrelated link.
+function iface_is_vlan_of() {
+  local name="$1" parent="$2" vlan="$3"
+  local info
+  info="$(ip -d link show dev "$name" 2>/dev/null)" || return 1
+  [[ "$info" =~ ^[0-9]+:\ ${name}@${parent}: ]] || return 1
+  [[ "$info" =~ vlan\ (protocol\ [^\ ]+\ )?id\ ${vlan}([^0-9]|$) ]] || return 1
 }
 
 # Validate interface for static routes: same as valid_interface, but also
@@ -98,13 +109,14 @@ for ARG in "$@"; do
 done
 
 if [ "${#VPC_ARGS[@]}" -lt 1 ]; then
-  echo "Usage: $0 [ASN] <VPC-SUBNET-NAME-1>:v=<VLAN>:i=<INTERFACE1>[:i=<INTERFACE2>...]:a=<ADDRESS1>[:a=<ADDRESS2>...] [<VPC-SUBNET-NAME-2>:...] [--routes <PREFIX1>:i=<INTERFACE>[:d=<DISTANCE>] [<PREFIX2>:...]] [--roce <INTERFACE1>:a=<ADDRESS1> [<INTERFACE2>:a=<ADDRESS2>...]]"
+  echo "Usage: $0 [ASN] <VPC-SUBNET-NAME-1>:v=<VLAN>:i=<INTERFACE1>[,<ALIAS1>][:i=<INTERFACE2>[,<ALIAS2>]...]:a=<ADDRESS1>[:a=<ADDRESS2>...] [<VPC-SUBNET-NAME-2>:...] [--routes <PREFIX1>:i=<INTERFACE>[:d=<DISTANCE>] [<PREFIX2>:...]] [--roce <INTERFACE-OR-ALIAS1>:a=<ADDRESS1> [<INTERFACE-OR-ALIAS2>:a=<ADDRESS2>...]]"
   echo "ASN will default to 64999 if not provided"
   echo "Addresses should be IPv4 /32"
   echo "VLAN 0 means untagged"
   echo "At least one VPC subnet is required, and at least one interface, VLAN and address per VPC; parameters (v=, i=, a=) can appear in any order"
+  echo "Each i= may include an optional ,<ALIAS> (e.g. i=eth0,vpc0) used to name the generated VLAN sub-interface instead of the default <INTERFACE>.<VLAN>, which can exceed the OS interface name length limit; the alias is only valid when VLAN is non-zero"
   echo "Static routes are optional and specified after --routes as <PREFIX>:i=<INTERFACE>[:d=<DISTANCE>]; PREFIX is an IPv4 CIDR, DISTANCE (1-255) defaults to FRR's default if omitted"
-  echo "RoCE addresses are optional and specified after --roce as <INTERFACE>:a=<ADDRESS>; each address (IPv4 /32) is assigned to that interface and advertised only on that interface's BGP session; INTERFACE must also be a VPC interface (i=), one address per interface"
+  echo "RoCE addresses are optional and specified after --roce as <INTERFACE-OR-ALIAS>:a=<ADDRESS>; each address (IPv4 /32) is assigned to that interface and advertised only on that interface's BGP session; the interface must also be a VPC interface (i=), referenced by either its name or its alias if one was set, one address per interface"
   exit 1
 fi
 
@@ -119,11 +131,16 @@ ROCE_NETWORK_CONFIG=""
 declare -A VPC_NAMES_SEEN
 declare -A ROCE_ADDR
 declare -A ROCE_MATCHED
+declare -A ALIAS_SEEN
 
-# Parse --roce args into a map (base interface -> IPv4 /32 address). Each RoCE
+# Parse --roce args into a map (base interface or alias -> IPv4 /32 address). Each RoCE
 # address rides the existing VPC session on its interface, so binding to the
 # effective neighbor (and any VLAN sub-interface) happens later in the VPC loop.
 for ARG in "${ROCE_ARGS[@]}"; do
+  if [[ "$ARG" != *:* ]]; then
+    echo "Invalid --roce argument: $ARG (hint: use <INTERFACE-OR-ALIAS>:a=<ADDRESS/32>)" >&2
+    exit 1
+  fi
   IFACE="${ARG%%:*}"
   REST="${ARG#*:}"
 
@@ -163,6 +180,7 @@ for ARG in "${VPC_ARGS[@]}"; do
 
   VLAN=""
   INTERFACES=()
+  ALIASES=()
   ADDRESSES=()
 
   # Parse the rest, split by colon
@@ -173,7 +191,13 @@ for ARG in "${VPC_ARGS[@]}"; do
         VLAN="${PART#v=}"
         ;;
       i=*)
-        INTERFACES+=("${PART#i=}")
+        IFACE_SPEC="${PART#i=}"
+        INTERFACES+=("${IFACE_SPEC%%,*}")
+        if [[ "$IFACE_SPEC" == *,* ]]; then
+          ALIASES+=("${IFACE_SPEC#*,}")
+        else
+          ALIASES+=("")
+        fi
         ;;
       a=*)
         ADDRESSES+=("${PART#a=}")
@@ -208,33 +232,78 @@ for ARG in "${VPC_ARGS[@]}"; do
     echo "At least one interface is required in argument: $ARG" >&2
     exit 1
   fi
-  for IFACE in "${INTERFACES[@]}"; do
+  for ((IDX=0; IDX<${#INTERFACES[@]}; IDX++)); do
+    IFACE="${INTERFACES[$IDX]}"
+    ALIAS="${ALIASES[$IDX]}"
     if ! valid_interface "$IFACE"; then
       echo "Invalid interface: $IFACE in argument: $ARG" >&2
       exit 1
     fi
+    if [[ -n "$ALIAS" ]]; then
+      if ! valid_interface "$ALIAS"; then
+        echo "Invalid interface alias: $ALIAS in argument: $ARG" >&2
+        exit 1
+      fi
+      if [[ -n "${ALIAS_SEEN[$ALIAS]}" ]]; then
+        echo "Duplicate interface alias detected: $ALIAS" >&2
+        exit 1
+      fi
+      ALIAS_SEEN[$ALIAS]=1
+    fi
+
     IFACE_NAME="${IFACE}"
     ip l set dev "${IFACE_NAME}" up || echo "warning: could not set interface ${IFACE_NAME} up" >&2
     if [ "${VLAN}" -ne 0 ] ; then
-        IFACE_NAME="${IFACE}.${VLAN}"
-        if ! ip link show "${IFACE_NAME}" >/dev/null 2>&1 ; then
+        if [[ -n "$ALIAS" ]]; then
+          IFACE_NAME="${ALIAS}"
+        else
+          IFACE_NAME="${IFACE}.${VLAN}"
+          if ! valid_route_interface "${IFACE_NAME}"; then
+            echo "Generated VLAN sub-interface name ${IFACE_NAME} exceeds the interface name length limit; provide an alias via i=${IFACE},<ALIAS> in argument: $ARG" >&2
+            exit 1
+          fi
+        fi
+        if ip link show "${IFACE_NAME}" >/dev/null 2>&1 ; then
+            if ! iface_is_vlan_of "${IFACE_NAME}" "${IFACE}" "${VLAN}"; then
+              echo "Interface ${IFACE_NAME} already exists and is not a VLAN ${VLAN} sub-interface of ${IFACE}; refusing to reuse it" >&2
+              exit 1
+            fi
+        else
             ip l a link "${IFACE}" name "${IFACE_NAME}" type vlan id "${VLAN}" || echo "warning: could not create vlan interface ${IFACE_NAME}" >&2
         fi
         ip l set dev "${IFACE_NAME}" up || echo "warning: could not set interface ${IFACE_NAME} up" >&2
+    elif [[ -n "$ALIAS" ]]; then
+      echo "Alias ${ALIAS} specified for interface ${IFACE} but VLAN is 0 (untagged); alias only applies to VLAN sub-interfaces" >&2
+      exit 1
     fi
+
+    # RoCE addresses may be attached by either the interface's physical name
+    # or its alias (if it has one); both resolve to the same BGP session.
+    ROCE_REF=""
+    if [[ -n "$ALIAS" ]] && [[ -n "${ROCE_ADDR[$ALIAS]}" ]]; then
+      ROCE_REF="$ALIAS"
+    fi
+    if [[ -n "${ROCE_ADDR[$IFACE]}" ]]; then
+      if [[ -n "$ROCE_REF" ]]; then
+        echo "RoCE interface ${IFACE} specified by both its name and its alias ${ALIAS}; use only one" >&2
+        exit 1
+      fi
+      ROCE_REF="$IFACE"
+    fi
+
     # By default the neighbor advertises the shared per-VPC route-map. If this
     # interface has a RoCE address, swap in a per-interface route-map that permits
     # both the VPC prefixes and that one RoCE /32, so the RoCE address is
     # advertised only on this interface's session.
     OUT_ROUTE_MAP="${VPC_SUBNET_NAME}"
-    if [[ -n "${ROCE_ADDR[$IFACE]}" ]]; then
-      if [[ -n "${ROCE_MATCHED[$IFACE]}" ]]; then
-        echo "RoCE interface ${IFACE} is used by more than one VPC attachment; cannot determine a unique session" >&2
+    if [[ -n "$ROCE_REF" ]]; then
+      if [[ -n "${ROCE_MATCHED[$ROCE_REF]}" ]]; then
+        echo "RoCE interface ${ROCE_REF} is used by more than one VPC attachment; cannot determine a unique session" >&2
         exit 1
       fi
-      ROCE_MATCHED[$IFACE]=1
-      ROCE_IP="${ROCE_ADDR[$IFACE]}"
-      OUT_ROUTE_MAP="roce-${IFACE}-v${VLAN}"
+      ROCE_MATCHED[$ROCE_REF]=1
+      ROCE_IP="${ROCE_ADDR[$ROCE_REF]}"
+      OUT_ROUTE_MAP="roce-${ROCE_REF}-v${VLAN}"
       ROCE_CONFIG+="ip prefix-list ${OUT_ROUTE_MAP} permit ${ROCE_IP}
 !
 route-map ${OUT_ROUTE_MAP} permit 10
