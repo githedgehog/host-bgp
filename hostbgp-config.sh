@@ -1,10 +1,13 @@
 #!/bin/bash
 
 # Usage:
-# ./hostbgp-config.sh [ASN] <VPC-SUBNET-NAME-1>:v=<VLAN>:i=<INTERFACE1>[,<ALIAS1>][:i=<INTERFACE2>[,<ALIAS2>]...]:a=<ADDRESS1>[:a=<ADDRESS2>...] [<VPC-SUBNET-NAME-2>:...] [--routes <PREFIX1>:i=<INTERFACE>[:d=<DISTANCE>] [<PREFIX2>:...]] [--roce <INTERFACE-OR-ALIAS1>:a=<ADDRESS1> [<INTERFACE-OR-ALIAS2>:a=<ADDRESS2>...]]
+# ./hostbgp-config.sh [ASN] <VPC-SUBNET-NAME-1>:v=<VLAN>:i=<INTERFACE1>[,<ALIAS1>][:i=<INTERFACE2>[,<ALIAS2>]...]:a=<ADDRESS1>[:a=<ADDRESS2>...] [<VPC-SUBNET-NAME-2>:...] [--mtu <MTU>] [--routes <PREFIX1>:i=<INTERFACE>[:d=<DISTANCE>] [<PREFIX2>:...]] [--roce <INTERFACE-OR-ALIAS1>:a=<ADDRESS1> [<INTERFACE-OR-ALIAS2>:a=<ADDRESS2>...]]
 
 OUTPUT_FILE="/etc/frr/frr.conf"
 DEFAULT_ASN=64999
+# Jumbo frames by default: 9000 bytes of payload plus room for the RoCE/UDP
+# encapsulation overhead, matching what the fabric is provisioned with.
+DEFAULT_MTU=9036
 
 # Validate ASN
 function valid_asn() {
@@ -74,18 +77,49 @@ function valid_vpc_name() {
     [[ "$1" =~ ^[a-zA-Z0-9_-]+$ ]]
 }
 
+# Validate MTU: 68 is the smallest MTU an IPv4 link may have (RFC 791), 65535
+# the largest value the kernel accepts on a netdev. Drivers impose their own
+# tighter limits, which is why setting it is best-effort at runtime.
+function valid_mtu() {
+  [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 68 ] && [ "$1" -le 65535 ]
+}
+
+declare -A MTU_SET
+function set_mtu() {
+  local iface="$1"
+  [[ -n "${MTU_SET[$iface]}" ]] && return 0
+  MTU_SET[$iface]=1
+  ip l set dev "${iface}" mtu "${MTU}" || echo "warning: could not set MTU ${MTU} on interface ${iface}" >&2
+}
+
 ASN="$DEFAULT_ASN"
 if valid_asn "$1"; then
   ASN="$1"
   shift
 fi
 
+MTU="$DEFAULT_MTU"
 VPC_ARGS=()
 ROUTE_ARGS=()
 ROCE_ARGS=()
 SECTION="vpc"
+EXPECT_MTU=0
 for ARG in "$@"; do
+  # --mtu takes a value and does not open a section, so it may appear anywhere
+  if [ "$EXPECT_MTU" -eq 1 ]; then
+    MTU="$ARG"
+    EXPECT_MTU=0
+    continue
+  fi
   case "$ARG" in
+    --mtu)
+      EXPECT_MTU=1
+      continue
+      ;;
+    --mtu=*)
+      MTU="${ARG#--mtu=}"
+      continue
+      ;;
     --routes)
       SECTION="routes"
       continue
@@ -108,12 +142,22 @@ for ARG in "$@"; do
   esac
 done
 
+if [ "$EXPECT_MTU" -eq 1 ]; then
+  echo "--mtu requires a value" >&2
+  exit 1
+fi
+if ! valid_mtu "$MTU"; then
+  echo "Invalid MTU: $MTU (hint: must be an integer between 68 and 65535)" >&2
+  exit 1
+fi
+
 if [ "${#VPC_ARGS[@]}" -lt 1 ]; then
-  echo "Usage: $0 [ASN] <VPC-SUBNET-NAME-1>:v=<VLAN>:i=<INTERFACE1>[,<ALIAS1>][:i=<INTERFACE2>[,<ALIAS2>]...]:a=<ADDRESS1>[:a=<ADDRESS2>...] [<VPC-SUBNET-NAME-2>:...] [--routes <PREFIX1>:i=<INTERFACE>[:d=<DISTANCE>] [<PREFIX2>:...]] [--roce <INTERFACE-OR-ALIAS1>:a=<ADDRESS1> [<INTERFACE-OR-ALIAS2>:a=<ADDRESS2>...]]"
+  echo "Usage: $0 [ASN] <VPC-SUBNET-NAME-1>:v=<VLAN>:i=<INTERFACE1>[,<ALIAS1>][:i=<INTERFACE2>[,<ALIAS2>]...]:a=<ADDRESS1>[:a=<ADDRESS2>...] [<VPC-SUBNET-NAME-2>:...] [--mtu <MTU>] [--routes <PREFIX1>:i=<INTERFACE>[:d=<DISTANCE>] [<PREFIX2>:...]] [--roce <INTERFACE-OR-ALIAS1>:a=<ADDRESS1> [<INTERFACE-OR-ALIAS2>:a=<ADDRESS2>...]]"
   echo "ASN will default to 64999 if not provided"
   echo "Addresses should be IPv4 /32"
   echo "VLAN 0 means untagged"
   echo "At least one VPC subnet is required, and at least one interface, VLAN and address per VPC; parameters (v=, i=, a=) can appear in any order"
+  echo "Every VPC interface handled by this script (parent, plus the VLAN sub-interface when VLAN is non-zero) is set to MTU ${DEFAULT_MTU} unless --mtu <MTU> (68-65535) overrides it; failing to apply the MTU is only a warning"
   echo "Each i= may include an optional ,<ALIAS> (e.g. i=eth0,vpc0) used to name the generated VLAN sub-interface instead of the default <INTERFACE>.<VLAN>, which can exceed the OS interface name length limit; the alias is only valid when VLAN is non-zero"
   echo "Static routes are optional and specified after --routes as <PREFIX>:i=<INTERFACE>[:d=<DISTANCE>]; PREFIX is an IPv4 CIDR, DISTANCE (1-255) defaults to FRR's default if omitted"
   echo "RoCE addresses are optional and specified after --roce as <INTERFACE-OR-ALIAS>:a=<ADDRESS>; each address (IPv4 /32) is assigned to that interface and advertised only on that interface's BGP session; the interface must also be a VPC interface (i=), referenced by either its name or its alias if one was set, one address per interface"
@@ -253,6 +297,7 @@ for ARG in "${VPC_ARGS[@]}"; do
 
     IFACE_NAME="${IFACE}"
     ip l set dev "${IFACE_NAME}" up || echo "warning: could not set interface ${IFACE_NAME} up" >&2
+    set_mtu "${IFACE_NAME}"
     if [ "${VLAN}" -ne 0 ] ; then
         if [[ -n "$ALIAS" ]]; then
           IFACE_NAME="${ALIAS}"
@@ -272,6 +317,7 @@ for ARG in "${VPC_ARGS[@]}"; do
             ip l a link "${IFACE}" name "${IFACE_NAME}" type vlan id "${VLAN}" || echo "warning: could not create vlan interface ${IFACE_NAME}" >&2
         fi
         ip l set dev "${IFACE_NAME}" up || echo "warning: could not set interface ${IFACE_NAME} up" >&2
+        set_mtu "${IFACE_NAME}"
     elif [[ -n "$ALIAS" ]]; then
       echo "Alias ${ALIAS} specified for interface ${IFACE} but VLAN is 0 (untagged); alias only applies to VLAN sub-interfaces" >&2
       exit 1
